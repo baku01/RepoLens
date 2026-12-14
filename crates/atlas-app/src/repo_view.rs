@@ -1833,10 +1833,23 @@ impl RepoView {
             .into_any_element()
         } else if rows_len == 0 {
             ui::empty_state("No textual changes (mode or rename only).", t).into_any_element()
+        } else if split {
+            // Side by side: both halves share the viewer width. Sizing the halves to the
+            // longest line pushed the new side off screen; long lines are clipped here and
+            // scroll horizontally in the unified layout.
+            scrollbar::frame(
+                uniform_list("diff-rows", rows_len, cx.processor(Self::render_diff_rows))
+                    .track_scroll(&diff.scroll)
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.)),
+                scrollbar::vertical("diff-scrollbar", &diff.scroll, t),
+            )
+            .into_any_element()
         } else {
             // Measure a code row (hunk headers are not sized to the code) so `uniform_list`
             // knows how far it can scroll horizontally.
-            let rows = if split { &diff.split } else { &diff.unified };
+            let rows = &diff.unified;
             let measure_ix = rows.iter().position(|row| row.header.is_none());
             scrollbar::frame(
                 uniform_list("diff-rows", rows_len, cx.processor(Self::render_diff_rows))
@@ -1950,8 +1963,13 @@ impl RepoView {
         let advance = text_system
             .ch_advance(text_system.resolve_font(&gpui::font(mono_font())), px(font))
             .unwrap_or(px(font * 0.62));
-        let cell_w = px(48. + 18. + 24.) + advance * diff.widest_chars as f32;
-        let row_w = if split { cell_w * 2. + px(1.) } else { cell_w };
+        let (cell_w, row_w) = if split {
+            // Two equal halves of the viewer (see `render_diff`).
+            (px(0.), px(0.))
+        } else {
+            let cell_w = px(48. + 18. + 24.) + advance * diff.widest_chars as f32;
+            (cell_w, cell_w)
+        };
         range
             .filter_map(|ix| {
                 let row = rows.get(ix)?;
