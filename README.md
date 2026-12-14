@@ -21,6 +21,8 @@ hosting APIs. RepoLens is a native desktop app for macOS and Windows, written in
 ![Rust](https://img.shields.io/badge/Rust-2024-B7410E?logo=rust&logoColor=white)
 ![GPUI](https://img.shields.io/badge/UI-GPUI-7C5CFF)
 
+**English** · [Português](README.pt-BR.md)
+
 [Download](#installation) · [Features](#features) · [Usage](#usage) · [Shortcuts](#keyboard-shortcuts) · [Development](#development)
 
 <img src="docs/screenshots/graph.png" alt="Commit graph with branches, tags and the commit details panel" width="900">
