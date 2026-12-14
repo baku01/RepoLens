@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.6](https://github.com/baku01/RepoLens/compare/v0.1.5...v0.1.6) (2026-12-14)
+
+
+### Features
+
+* soft-wrap code viewer, sharper ASCII scenes and UI polish ([b116790](https://github.com/baku01/RepoLens/commit/b116790079c7773247d62d7ef515a00ede430584))
+* UI polish, soft-wrap code viewer, sharper ASCII scenes, RepoLens rename ([5bf235c](https://github.com/baku01/RepoLens/commit/5bf235c9b26a29d45d9bc8d2de1e2c1f22865705))
+
+
+### Bug Fixes
+
+* **deps:** bump serde_json to 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) ([7aea48b](https://github.com/baku01/RepoLens/commit/7aea48bcbbb77dc6a1787936ed7774194947a5c1))
+* side-by-side diff halves share the viewer width ([015286a](https://github.com/baku01/RepoLens/commit/015286a759e9777497bc9be147bc2d6464425535))
+
 ## [0.1.5](https://github.com/baku01/repo-atlas/compare/v0.1.4...v0.1.5) (2026-12-04)
 
 
