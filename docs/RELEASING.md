@@ -20,7 +20,7 @@
 ### Assets of each release
 
 ```
-repo-atlas-vX.Y.Z-macos-aarch64.zip      Repo Atlas.app (ad-hoc signed)
+repo-atlas-vX.Y.Z-macos-aarch64.zip      RepoLens.app (ad-hoc signed)
 repo-atlas-vX.Y.Z-macos-x86_64.zip
 repo-atlas-vX.Y.Z-windows-x86_64.zip     repo-atlas.exe
 SHA256SUMS.txt   SHA256SUMS.txt.sig      base64 Ed25519 signature of SHA256SUMS.txt
@@ -28,7 +28,7 @@ SHA256SUMS.txt   SHA256SUMS.txt.sig      base64 Ed25519 signature of SHA256SUMS.
 
 ## Distribution caveats
 
-* **macOS without an Apple Developer ID.** Apps are ad-hoc signed (required on Apple Silicon). The *first* launch of a downloaded copy shows the Gatekeeper warning: open *System Settings → Privacy & Security → Open Anyway*, or run `xattr -dr com.apple.quarantine "/Applications/Repo Atlas.app"`. Updates installed by the app itself carry no quarantine flag. With a paid account, add `codesign --options runtime` + `notarytool` to `scripts/package-macos.sh`.
+* **macOS without an Apple Developer ID.** Apps are ad-hoc signed (required on Apple Silicon). The *first* launch of a downloaded copy shows the Gatekeeper warning: open *System Settings → Privacy & Security → Open Anyway*, or run `xattr -dr com.apple.quarantine "/Applications/RepoLens.app"`. Updates installed by the app itself carry no quarantine flag. With a paid account, add `codesign --options runtime` + `notarytool` to `scripts/package-macos.sh`.
 * **Windows without a certificate.** SmartScreen may warn on first run. Azure Trusted Signing or SignPath can be added after the build step.
 * The in-place update needs write access to the install location (`/Applications` is fine for admin users).
 

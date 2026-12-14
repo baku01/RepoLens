@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Repo Atlas desktop application (GPUI): explore remote GitHub and GitLab repositories without cloning."
+description = "RepoLens desktop application (GPUI): explore remote GitHub and GitLab repositories without cloning."
 
 [[bin]]
 name = "repo-atlas"

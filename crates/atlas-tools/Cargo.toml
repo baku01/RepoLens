@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Release tooling for Repo Atlas: signs and verifies SHA256SUMS.txt with Ed25519 (used only by CI)."
+description = "Release tooling for RepoLens: signs and verifies SHA256SUMS.txt with Ed25519 (used only by CI)."
 publish = false
 
 [[bin]]

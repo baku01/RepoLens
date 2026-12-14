@@ -1,4 +1,4 @@
-"""Builds Repo Atlas app icons (macOS .icns/.png and Windows .ico) from packaging/icon*.svg.
+"""Builds RepoLens app icons (macOS .icns/.png and Windows .ico) from packaging/icon*.svg.
 
 Usage:
   make_icon.py --all                # regenerates packaging/macos/AppIcon.icns, AppIcon512.png and packaging/windows/AppIcon.ico

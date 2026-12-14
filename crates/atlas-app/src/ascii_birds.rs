@@ -1,4 +1,4 @@
-//! Seamless infinite looping ASCII birds animation for the Repo Atlas opening screen,
+//! Seamless infinite looping ASCII birds animation for the RepoLens opening screen,
 //! adapted from CameronFoxly's "Birds" (ascii-motion.app) using staggered toroidal wrapping
 //! so the flock flies continuously without empty gaps or jump cuts.
 

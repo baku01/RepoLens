@@ -1,4 +1,4 @@
-//! `atlas-core`: everything Repo Atlas does that does not need a window.
+//! `atlas-core`: everything RepoLens does that does not need a window.
 //!
 //! * [`url`] – understand pasted GitHub / GitLab addresses
 //! * [`provider`], [`github`], [`gitlab`] – read-only access to remote repositories

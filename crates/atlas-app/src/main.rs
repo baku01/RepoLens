@@ -1,4 +1,4 @@
-//! Repo Atlas — explore remote GitHub and GitLab repositories without cloning them.
+//! RepoLens — explore remote GitHub and GitLab repositories without cloning them.
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),

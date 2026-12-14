@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Provider-agnostic engine for Repo Atlas: remote repository access, commit graph, diff, search and self-update."
+description = "Provider-agnostic engine for RepoLens: remote repository access, commit graph, diff, search and self-update."
 
 [dependencies]
 serde.workspace = true
