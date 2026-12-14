@@ -4,8 +4,8 @@
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>Repo Atlas</string>
-  <key>CFBundleDisplayName</key><string>Repo Atlas</string>
+  <key>CFBundleName</key><string>RepoLens</string>
+  <key>CFBundleDisplayName</key><string>RepoLens</string>
   <key>CFBundleIdentifier</key><string>com.repoatlas.app</string>
   <key>CFBundleExecutable</key><string>repo-atlas</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>

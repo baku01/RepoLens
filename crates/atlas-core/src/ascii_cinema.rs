@@ -6,9 +6,12 @@
 //! - `nekos.best` — curated animated anime scene cuts with exact anime titles
 //! - `otakugifs.xyz` — animated anime reaction/action cuts
 //!
-//! Each GIF is decoded into RGBA frames, aspect-cropped to a dense widescreen grid
-//! (`96 × 20`), auto-contrast stretched per frame, mapped to a dense 69-character
-//! luminance ramp, and run-length color-encoded (`0xRRGGBB`) for 60fps rendering.
+//! Each GIF is decoded into RGBA frames, aspect-cropped to a widescreen grid (`112 × 26`) and
+//! area-averaged per cell. Brightness is normalized once for the whole scene (per-frame
+//! stretching made scenes flicker), luminance picks a glyph from a short, evenly weighted ramp,
+//! strong contours get directional glyphs (`|`, `/`, `-`, `\`) so shapes read clearly, and colors keep
+//! their hue while following the normalized brightness. Colors are run-length encoded
+//! (`0xRRGGBB`) so every frame renders with few highlight runs.
 
 use std::io::Cursor;
 use std::ops::Range;
@@ -20,14 +23,25 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::http::Http;
 
-pub const COLS: usize = 96;
-pub const ROWS: usize = 20;
-const MAX_FRAMES: usize = 36;
+pub const COLS: usize = 112;
+pub const ROWS: usize = 26;
+const MAX_FRAMES: usize = 48;
 const MAX_GIF_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 512 * 1024;
 
-/// Dense 69-level ASCII luminance ramp from darkest (`' '`) to brightest (`'@'`).
-const DENSE_RAMP: &[u8] = b" .'`^\",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
+/// Luminance ramp from darkest (`' '`) to brightest (`'@'`). Few, evenly spaced densities read
+/// as a picture; long ramps mostly add noise at this resolution.
+const RAMP: &[u8] = b" .:;+*?%S#@";
+/// Monospace cell width / height assumed when cropping (the banner sizes its lines to match).
+const CELL_ASPECT: f32 = 0.56;
+/// Samples per cell side (area average instead of a few point samples: less aliasing).
+const SAMPLES: u32 = 4;
+/// Gamma applied to normalized luminance: > 1 keeps busy mid-tone backgrounds sparse.
+const GAMMA: f32 = 1.1;
+/// Normalized luminance below which a cell stays blank.
+const BLANK_BELOW: f32 = 0.03;
+/// Sobel magnitude (on normalized luminance) above which a cell becomes a contour glyph.
+const EDGE_THRESHOLD: f32 = 2.2;
 
 /// Curated iconic Movies, TV Series, and Anime queries on Internet Archive (`mediatype:movies`).
 const ARCHIVE_QUERIES: &[(&str, &str)] = &[
@@ -399,20 +413,32 @@ pub fn decode_gif_to_ascii(
     }
 
     let step = raw_frames.len().div_ceil(MAX_FRAMES).max(1);
-    let mut frames = Vec::with_capacity(raw_frames.len().min(MAX_FRAMES));
+    let mut sampled = Vec::with_capacity(raw_frames.len().min(MAX_FRAMES));
     for (idx, frame) in raw_frames.into_iter().enumerate() {
         if idx % step != 0 {
             continue;
         }
         let (num, den) = frame.delay().numer_denom_ms();
-        let base_ms = num.checked_div(den).unwrap_or(80);
-        let delay_ms = (base_ms.max(40) * step as u32).clamp(45, 180);
-        let lines = image_to_dense_ascii(frame.buffer());
-        frames.push(AsciiFrame { lines, delay_ms });
+        // Like browsers, treat missing / tiny delays as 100 ms.
+        let base_ms = match num.checked_div(den) {
+            Some(ms) if ms >= 20 => ms,
+            _ => 100,
+        };
+        let delay_ms = (base_ms * step as u32).clamp(40, 200);
+        sampled.push((sample_cells(frame.buffer()), delay_ms));
     }
-    if frames.len() < 2 {
+    if sampled.len() < 2 {
         return Err(Error::Invalid("Not enough sampled GIF frames".to_string()));
     }
+
+    let (lo, hi) = scene_levels(sampled.iter().map(|(cells, _)| cells.as_slice()));
+    let frames = sampled
+        .iter()
+        .map(|(cells, delay_ms)| AsciiFrame {
+            lines: cells_to_lines(cells, lo, hi),
+            delay_ms: *delay_ms,
+        })
+        .collect();
 
     Ok(AsciiScene {
         title,
@@ -422,93 +448,149 @@ pub fn decode_gif_to_ascii(
     })
 }
 
-/// Converts a single RGBA frame into `ROWS` dense, auto-contrasted, run-length colored ASCII lines.
-fn image_to_dense_ascii(img: &RgbaImage) -> Vec<AsciiLine> {
+/// Average color and luminance of one grid cell.
+#[derive(Debug, Clone, Copy)]
+struct Cell {
+    r: f32,
+    g: f32,
+    b: f32,
+    lum: f32,
+}
+
+/// Center-crops a frame to the grid's aspect and area-averages it into `COLS × ROWS` cells.
+fn sample_cells(img: &RgbaImage) -> Vec<Cell> {
     let w = img.width().max(1) as f32;
     let h = img.height().max(1) as f32;
-
-    // Monospace glyph aspect ratio (~0.56 width/height) -> compute widescreen center-crop.
-    let target_aspect = (COLS as f32 * 0.56) / (ROWS as f32);
-    let src_aspect = w / h;
-    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > target_aspect {
+    let target_aspect = (COLS as f32 * CELL_ASPECT) / (ROWS as f32);
+    let (crop_x, crop_y, crop_w, crop_h) = if w / h > target_aspect {
         let new_w = h * target_aspect;
         ((w - new_w) * 0.5, 0.0, new_w, h)
     } else {
         let new_h = w / target_aspect;
         (0.0, (h - new_h) * 0.5, w, new_h)
     };
-
-    // Pass 1: 2x2 supersampled RGB + luminance per cell.
-    let total = COLS * ROWS;
-    let mut cells = Vec::with_capacity(total);
-    let mut lums = Vec::with_capacity(total);
     let cell_w = crop_w / COLS as f32;
     let cell_h = crop_h / ROWS as f32;
     let max_x = img.width().saturating_sub(1);
     let max_y = img.height().saturating_sub(1);
+    let n = (SAMPLES * SAMPLES) as f32;
 
+    let mut cells = Vec::with_capacity(COLS * ROWS);
     for row in 0..ROWS {
         for col in 0..COLS {
-            let mut r_sum = 0.0f32;
-            let mut g_sum = 0.0f32;
-            let mut b_sum = 0.0f32;
-            for sy in [0.25f32, 0.75] {
-                for sx in [0.25f32, 0.75] {
-                    let px = ((crop_x + (col as f32 + sx) * cell_w) as u32).min(max_x);
-                    let py = ((crop_y + (row as f32 + sy) * cell_h) as u32).min(max_y);
+            let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let fx = (sx as f32 + 0.5) / SAMPLES as f32;
+                    let fy = (sy as f32 + 0.5) / SAMPLES as f32;
+                    let px = ((crop_x + (col as f32 + fx) * cell_w) as u32).min(max_x);
+                    let py = ((crop_y + (row as f32 + fy) * cell_h) as u32).min(max_y);
                     let p = img.get_pixel(px, py).0;
-                    let a = p[3] as f32 / 255.0;
-                    r_sum += p[0] as f32 * a;
-                    g_sum += p[1] as f32 * a;
-                    b_sum += p[2] as f32 * a;
+                    // Transparent pixels fade to the black screen.
+                    let a = f32::from(p[3]) / 255.0;
+                    r += f32::from(p[0]) * a;
+                    g += f32::from(p[1]) * a;
+                    b += f32::from(p[2]) * a;
                 }
             }
-            let r = (r_sum * 0.25).clamp(0.0, 255.0);
-            let g = (g_sum * 0.25).clamp(0.0, 255.0);
-            let b = (b_sum * 0.25).clamp(0.0, 255.0);
+            let (r, g, b) = (r / n, g / n, b / n);
             let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            cells.push((r, g, b, lum));
-            lums.push(lum);
+            cells.push(Cell { r, g, b, lum });
         }
     }
+    cells
+}
 
-    // Adaptive percentile contrast stretching (4th .. 96th) for sharp, dense cinema detail.
-    lums.sort_by(|a, b| a.total_cmp(b));
-    let lo = lums[(total as f32 * 0.04) as usize];
-    let hi = lums[((total as f32 * 0.96) as usize).min(total - 1)];
-    let range = (hi - lo).max(32.0);
-    let ramp_max = (DENSE_RAMP.len() - 1) as f32;
+/// Black / white points shared by every frame of a scene (2nd .. 98.5th luminance percentile),
+/// so brightness stays stable across frames instead of pumping.
+fn scene_levels<'a>(frames: impl Iterator<Item = &'a [Cell]>) -> (f32, f32) {
+    let mut lums: Vec<f32> = frames
+        .flat_map(|cells| cells.iter().map(|c| c.lum))
+        .collect();
+    if lums.is_empty() {
+        return (0.0, 255.0);
+    }
+    lums.sort_unstable_by(|a, b| a.total_cmp(b));
+    let at = |q: f32| lums[((lums.len() as f32 * q) as usize).min(lums.len() - 1)];
+    (at(0.02), at(0.985))
+}
 
-    // Pass 2: build dense ASCII strings + run-length merged RGB color spans.
+/// Rounds a channel to 5 bits so neighbouring cells share colors (fewer highlight runs).
+fn quantize(channel: f32) -> u32 {
+    ((channel.clamp(0.0, 255.0) as u32 + 4).min(255)) & 0xF8
+}
+
+/// Turns one frame's cells into `ROWS` lines of `COLS` glyphs with run-length colors.
+fn cells_to_lines(cells: &[Cell], lo: f32, hi: f32) -> Vec<AsciiLine> {
+    let range = (hi - lo).max(40.0);
+    let norms: Vec<f32> = cells
+        .iter()
+        .map(|c| ((c.lum - lo) / range).clamp(0.0, 1.0))
+        .collect();
+    let norm_at = |row: isize, col: isize| {
+        let row = row.clamp(0, ROWS as isize - 1) as usize;
+        let col = col.clamp(0, COLS as isize - 1) as usize;
+        norms[row * COLS + col]
+    };
+    let ramp_max = (RAMP.len() - 1) as f32;
+
     let mut lines = Vec::with_capacity(ROWS);
     for row in 0..ROWS {
         let mut text = String::with_capacity(COLS);
         let mut spans: Vec<(Range<usize>, u32)> = Vec::new();
         for col in 0..COLS {
-            let (r, g, b, lum) = cells[row * COLS + col];
-            let norm = ((lum - lo) / range).clamp(0.0, 1.0);
-            // Slight gamma lift so mid-tones stay dense & expressive.
-            let shaped = norm.powf(0.88);
-            let idx = (shaped * ramp_max).round() as usize;
-            let ch = DENSE_RAMP[idx.min(DENSE_RAMP.len() - 1)] as char;
+            let cell = cells[row * COLS + col];
+            let norm = norms[row * COLS + col];
+            if norm <= BLANK_BELOW {
+                text.push(' ');
+                continue;
+            }
+            let shaped = norm.powf(GAMMA);
+            let mut ch = RAMP[((shaped * ramp_max).round() as usize).min(RAMP.len() - 1)] as char;
+
+            // Sobel on normalized luminance: strong contours become directional strokes.
+            let (r, c) = (row as isize, col as isize);
+            let gx = (norm_at(r - 1, c + 1) + 2.0 * norm_at(r, c + 1) + norm_at(r + 1, c + 1))
+                - (norm_at(r - 1, c - 1) + 2.0 * norm_at(r, c - 1) + norm_at(r + 1, c - 1));
+            let gy = (norm_at(r + 1, c - 1) + 2.0 * norm_at(r + 1, c) + norm_at(r + 1, c + 1))
+                - (norm_at(r - 1, c - 1) + 2.0 * norm_at(r - 1, c) + norm_at(r - 1, c + 1));
+            if norm > 0.12 && gx.hypot(gy) > EDGE_THRESHOLD {
+                // The contour runs perpendicular to the gradient (screen y grows downwards).
+                let angle = (gy.atan2(gx).to_degrees() + 90.0).rem_euclid(180.0);
+                ch = match angle {
+                    a if !(22.5..157.5).contains(&a) => '-',
+                    a if a < 67.5 => '\\',
+                    a if a < 112.5 => '|',
+                    _ => '/',
+                };
+            }
             text.push(ch);
 
-            if ch != ' ' {
-                // Mild saturation boost + 4-bit quantization so adjacent pixels merge cleanly.
-                let gray = lum;
-                let sat = 1.22;
-                let rq = ((gray + (r - gray) * sat).clamp(24.0, 255.0) as u8) & 0xF0;
-                let gq = ((gray + (g - gray) * sat).clamp(24.0, 255.0) as u8) & 0xF0;
-                let bq = ((gray + (b - gray) * sat).clamp(24.0, 255.0) as u8) & 0xF0;
-                let rgb = (u32::from(rq) << 16) | (u32::from(gq) << 8) | u32::from(bq);
-                if let Some((last_range, last_rgb)) = spans.last_mut()
-                    && *last_rgb == rgb
-                    && last_range.end == col
-                {
-                    last_range.end = col + 1;
+            // Keep the hue (slightly saturated) but let brightness follow the normalized
+            // luminance, so dark scenes stay readable and highlights pop.
+            let gray = cell.lum;
+            let saturate = |v: f32| gray + (v - gray) * 1.25;
+            let target = (0.18 + 0.82 * shaped) * 255.0;
+            let gain = target / gray.max(1.0);
+            let (mut cr, mut cg, mut cb) = (
+                saturate(cell.r) * gain,
+                saturate(cell.g) * gain,
+                saturate(cell.b) * gain,
+            );
+            // Never draw a glyph darker than the screen can show.
+            let peak = cr.max(cg).max(cb);
+            if peak < 70.0 {
+                let lift = 70.0 / peak.max(1.0);
+                if peak > 0.0 {
+                    (cr, cg, cb) = (cr * lift, cg * lift, cb * lift);
                 } else {
-                    spans.push((col..col + 1, rgb));
+                    (cr, cg, cb) = (70.0, 70.0, 70.0);
                 }
+            }
+            let rgb = (quantize(cr) << 16) | (quantize(cg) << 8) | quantize(cb);
+            match spans.last_mut() {
+                Some((last, last_rgb)) if *last_rgb == rgb && last.end == col => last.end = col + 1,
+                _ => spans.push((col..col + 1, rgb)),
             }
         }
         lines.push(AsciiLine { text, spans });
@@ -559,6 +641,60 @@ mod tests {
             assert!(frame.lines.iter().any(|l| !l.spans.is_empty()));
         }
         let _ = scene.frame_at(0.5);
+    }
+
+    #[test]
+    fn brightness_is_normalized_per_scene_not_per_frame() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            for scale in [1.0f32, 0.3] {
+                let mut img = RgbaImage::new(128, 32);
+                for y in 0..32 {
+                    for x in 0..128 {
+                        let v = (x as f32 * 2.0 * scale) as u8;
+                        img.put_pixel(x, y, Rgba([v, v, v, 255]));
+                    }
+                }
+                let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(80, 1));
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        let scene = decode_gif_to_ascii(&bytes, "Fade".to_string(), "CINEMA", "test").unwrap();
+        let dense = |frame: &AsciiFrame| {
+            frame
+                .lines
+                .iter()
+                .flat_map(|l| l.text.bytes())
+                .filter(|b| matches!(b, b'#' | b'@' | b'S' | b'%'))
+                .count()
+        };
+        assert!(
+            dense(&scene.frames[0]) > dense(&scene.frames[1]) * 2,
+            "the darker frame must stay darker instead of being re-stretched"
+        );
+    }
+
+    #[test]
+    fn contours_get_directional_glyphs() {
+        // A bright square on black: its sides must turn into | and - strokes.
+        let mut img = RgbaImage::new(224, 104);
+        for y in 0..104 {
+            for x in 0..224 {
+                let inside = (56..168).contains(&x) && (26..78).contains(&y);
+                let v = if inside { 255 } else { 0 };
+                img.put_pixel(x, y, Rgba([v, v, v, 255]));
+            }
+        }
+        let cells = sample_cells(&img);
+        let (lo, hi) = scene_levels(std::iter::once(cells.as_slice()));
+        let text: String = cells_to_lines(&cells, lo, hi)
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert!(text.contains('|'), "vertical edges");
+        assert!(text.contains('-'), "horizontal edges");
+        assert!(text.contains('@'), "bright fill");
     }
 
     #[test]

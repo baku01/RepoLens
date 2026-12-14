@@ -29,7 +29,7 @@
       <stop offset="80%" stop-color="#f0f6fc"/>
       <stop offset="100%" stop-color="#dce5f0"/>
     </linearGradient>
-    <!-- Subtle orbital accent ring (Repo Atlas blue-violet) -->
+    <!-- Subtle orbital accent ring (RepoLens blue-violet) -->
     <linearGradient id="orbitRing" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.55"/>
       <stop offset="50%" stop-color="#a371f7" stop-opacity="0.30"/>

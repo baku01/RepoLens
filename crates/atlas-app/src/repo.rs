@@ -1,5 +1,6 @@
 //! State and data loading of one open repository tab. Rendering lives in `repo_*.rs` files.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -111,8 +112,35 @@ pub struct OpenFile {
     pub truncated: bool,
     pub language: String,
     pub lines: Vec<Vec<Span>>,
+    /// Character count of every line (wrapping splits lines by characters).
+    pub line_chars: Vec<u32>,
     /// Index of the widest line, used to size the horizontal scroll extent.
     pub widest: usize,
+    /// Visual rows when "Wrap lines" is on, rebuilt whenever the viewer width changes.
+    pub wrap: RefCell<WrapLayout>,
+}
+
+/// Soft-wrap layout of an [`OpenFile`]: each visual row is `(line index, first char)`.
+#[derive(Debug, Clone, Default)]
+pub struct WrapLayout {
+    /// Columns per visual row the layout was built for (`0` = not built yet).
+    pub cols: usize,
+    pub rows: Vec<(u32, u32)>,
+}
+
+impl WrapLayout {
+    /// Splits every line into chunks of at most `cols` characters (empty lines keep one row).
+    pub fn build(line_chars: &[u32], cols: usize) -> WrapLayout {
+        let cols = cols.max(1);
+        let mut rows = Vec::with_capacity(line_chars.len());
+        for (line, &chars) in line_chars.iter().enumerate() {
+            let chunks = (chars as usize).div_ceil(cols).max(1);
+            for chunk in 0..chunks {
+                rows.push((line as u32, (chunk * cols) as u32));
+            }
+        }
+        WrapLayout { cols, rows }
+    }
 }
 
 pub struct FilesState {
@@ -1189,7 +1217,9 @@ fn build_open_file(path: &str, content: FileContent, dark: bool) -> OpenFile {
             truncated: false,
             language,
             lines: Vec::new(),
+            line_chars: Vec::new(),
             widest: 0,
+            wrap: RefCell::default(),
         };
     }
     let mut text = content.text();
@@ -1204,10 +1234,14 @@ fn build_open_file(path: &str, content: FileContent, dark: bool) -> OpenFile {
         truncated = true;
     }
     let lines = highlight::highlight(path, &text, dark);
-    let widest = lines
+    let line_chars: Vec<u32> = lines
+        .iter()
+        .map(|spans| spans.iter().map(|s| s.text.chars().count() as u32).sum())
+        .collect();
+    let widest = line_chars
         .iter()
         .enumerate()
-        .max_by_key(|(_, spans)| spans.iter().map(|s| s.text.chars().count()).sum::<usize>())
+        .max_by_key(|(_, chars)| **chars)
         .map(|(index, _)| index)
         .unwrap_or(0);
     OpenFile {
@@ -1217,7 +1251,9 @@ fn build_open_file(path: &str, content: FileContent, dark: bool) -> OpenFile {
         truncated,
         language,
         lines,
+        line_chars,
         widest,
+        wrap: RefCell::default(),
     }
 }
 
@@ -1422,5 +1458,17 @@ mod tests {
         );
         assert_eq!(text.lines.len(), 3);
         assert_eq!(text.widest, 1);
+        assert_eq!(text.line_chars, vec![1, 11, 1]);
+    }
+
+    #[test]
+    fn wrap_layout_splits_long_lines_and_keeps_empty_ones() {
+        let layout = WrapLayout::build(&[0, 4, 10], 4);
+        assert_eq!(layout.cols, 4);
+        assert_eq!(
+            layout.rows,
+            vec![(0, 0), (1, 0), (2, 0), (2, 4), (2, 8)],
+            "one row per empty or short line, ceil(chars / cols) rows otherwise"
+        );
     }
 }

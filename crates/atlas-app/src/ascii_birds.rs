@@ -1,4 +1,4 @@
-//! Seamless infinite looping ASCII birds animation for the Repo Atlas opening screen,
+//! Seamless infinite looping ASCII birds animation for the RepoLens opening screen,
 //! adapted from CameronFoxly's "Birds" (ascii-motion.app) using staggered toroidal wrapping
 //! so the flock flies continuously without empty gaps or jump cuts.
 
@@ -8,14 +8,14 @@ use std::time::Duration;
 use atlas_core::ascii_cinema::{self, AsciiLine, AsciiScene};
 use gpui::{
     Animation, AnimationExt, AnyElement, FontWeight, HighlightStyle, Hsla, Pixels, StyledText, div,
-    linear_color_stop, linear_gradient, prelude::*, pulsating_between, px, rgba,
+    ease_out_quint, linear_color_stop, linear_gradient, prelude::*, pulsating_between, px, rgba,
 };
 
 use crate::theme::{Theme, default_mono_font};
 
 /// Same grid as the cinema scenes, so the stage keeps its size when a scene replaces the birds.
-const COLS: usize = 96;
-const ROWS: usize = 20;
+const COLS: usize = 112;
+const ROWS: usize = 26;
 const _: () = assert!(COLS == ascii_cinema::COLS && ROWS == ascii_cinema::ROWS);
 /// Width / height of one character cell assumed by the cinema decoder.
 const CELL_ASPECT: f32 = 0.56;
@@ -118,27 +118,27 @@ const FLOCK: &[Bird] = &[
     Bird {
         x0: 0.14,
         y0: 0.78,
-        vx: 1.0,
-        vy: 1.0,
-        flaps: 8.0,
+        vx: 2.0,
+        vy: 2.0,
+        flaps: 16.0,
         flap_offset: 0.00,
         large: true,
     },
     Bird {
         x0: 0.48,
         y0: 0.44,
-        vx: 1.0,
-        vy: 1.0,
-        flaps: 8.0,
+        vx: 2.0,
+        vy: 2.0,
+        flaps: 16.0,
         flap_offset: 0.35,
         large: true,
     },
     Bird {
         x0: 0.78,
         y0: 0.15,
-        vx: 1.0,
-        vy: 1.0,
-        flaps: 8.0,
+        vx: 2.0,
+        vy: 2.0,
+        flaps: 16.0,
         flap_offset: 0.68,
         large: true,
     },
@@ -147,7 +147,7 @@ const FLOCK: &[Bird] = &[
         y0: 0.22,
         vx: 1.0,
         vy: 1.0,
-        flaps: 10.0,
+        flaps: 20.0,
         flap_offset: 0.20,
         large: false,
     },
@@ -156,17 +156,17 @@ const FLOCK: &[Bird] = &[
         y0: 0.70,
         vx: 1.0,
         vy: 1.0,
-        flaps: 10.0,
+        flaps: 20.0,
         flap_offset: 0.55,
         large: false,
     },
-    // The 96×20 stage is larger than the original 72×9 one: a few more birds keep it lively.
+    // The 112×26 stage is larger than the original 72×9 one: a few more birds keep it lively.
     Bird {
         x0: 0.04,
         y0: 0.36,
-        vx: 1.0,
-        vy: 1.0,
-        flaps: 8.0,
+        vx: 2.0,
+        vy: 2.0,
+        flaps: 16.0,
         flap_offset: 0.52,
         large: true,
     },
@@ -175,7 +175,7 @@ const FLOCK: &[Bird] = &[
         y0: 0.56,
         vx: 1.0,
         vy: 1.0,
-        flaps: 10.0,
+        flaps: 20.0,
         flap_offset: 0.83,
         large: false,
     },
@@ -184,16 +184,61 @@ const FLOCK: &[Bird] = &[
         y0: 0.94,
         vx: 1.0,
         vy: 1.0,
-        flaps: 10.0,
+        flaps: 20.0,
         flap_offset: 0.12,
         large: false,
     },
 ];
 
-/// Renders one ASCII frame into `ROWS` lines of `COLS` characters for `delta ∈ [0.0, 1.0]`.
-pub fn render_grid(delta: f32) -> Vec<String> {
+/// Full loop of the built-in animation. Foreground birds wrap twice per loop and background
+/// birds once, so the flock has depth (parallax) and still loops seamlessly.
+const BIRDS_LOOP_MS: u64 = 16_000;
+
+/// What occupies one cell of the birds stage; drives its color.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layer {
+    Empty,
+    /// A background star; `true` while it twinkles at full brightness.
+    Star(bool),
+    /// Small, distant bird (dimmer, slower).
+    Far,
+    /// Large foreground bird.
+    Near,
+}
+
+/// Sparse deterministic starfield: about one cell in 45 holds a star with its own twinkle rate.
+fn star_at(col: usize, row: usize) -> Option<(f32, f32)> {
+    let mut h = (col as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (row as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    if h % 45 != 0 {
+        return None;
+    }
+    // Integer twinkle cycles per loop keep the animation seamless.
+    let cycles = 1.0 + ((h >> 8) % 3) as f32;
+    let phase = ((h >> 16) % 1000) as f32 / 1000.0;
+    Some((cycles, phase))
+}
+
+/// Renders one frame for `delta ∈ [0.0, 1.0]` as `ROWS × COLS` cells tagged with their layer.
+pub fn render_layers(delta: f32) -> Vec<Vec<(char, Layer)>> {
     let d = delta.rem_euclid(1.0);
-    let mut grid = vec![vec![' '; COLS]; ROWS];
+    let mut grid = vec![vec![(' ', Layer::Empty); COLS]; ROWS];
+
+    for (row, cells) in grid.iter_mut().enumerate() {
+        for (col, cell) in cells.iter_mut().enumerate() {
+            if let Some((cycles, phase)) = star_at(col, row) {
+                let glow = ((d * cycles + phase) * std::f32::consts::TAU).sin();
+                *cell = match glow {
+                    g if g > 0.82 => ('+', Layer::Star(true)),
+                    g if g > -0.35 => ('.', Layer::Star(false)),
+                    _ => (' ', Layer::Empty),
+                };
+            }
+        }
+    }
 
     // Paint smaller background birds first so large foreground birds cleanly layer in front.
     for pass_large in [false, true] {
@@ -226,15 +271,21 @@ pub fn render_grid(delta: f32) -> Vec<String> {
                     }
                     let gx = origin_x + sx as isize;
                     if gx >= 0 && gx < COLS as isize {
-                        grid[gy as usize][gx as usize] = ch;
+                        let layer = if bird.large { Layer::Near } else { Layer::Far };
+                        grid[gy as usize][gx as usize] = (ch, layer);
                     }
                 }
             }
         }
     }
+    grid
+}
 
-    grid.into_iter()
-        .map(|row| row.into_iter().collect())
+/// Plain-text version of [`render_layers`] (one `String` per row).
+pub fn render_grid(delta: f32) -> Vec<String> {
+    render_layers(delta)
+        .into_iter()
+        .map(|row| row.into_iter().map(|(ch, _)| ch).collect())
         .collect()
 }
 
@@ -243,34 +294,47 @@ pub fn render_grid(delta: f32) -> Vec<String> {
 /// look like a photographic negative).
 const SCREEN_TOP: u32 = 0x0F141CFF;
 const SCREEN_BOTTOM: u32 = 0x080B10FF;
+const SCREEN_MID: u32 = 0x0B0F16FF;
 
-fn styled_ascii_line(line: String) -> StyledText {
-    // Fixed palette tuned for the dark screen (independent of the app theme).
-    let core: Hsla = rgba(0x9CD1FFFF).into();
-    let mid: Hsla = rgba(0x79C0FFC2).into();
-    let soft: Hsla = rgba(0x9BA6B68C).into();
+fn styled_ascii_line(cells: Vec<(char, Layer)>) -> StyledText {
+    // Fixed palette tuned for the dark screen (independent of the app theme): foreground birds
+    // are bright and bold, distant ones fade into the night, stars barely glow.
+    let core: Hsla = rgba(0xA8D8FFFF).into();
+    let mid: Hsla = rgba(0x79C0FFD9).into();
+    let soft: Hsla = rgba(0x9BB4D6A6).into();
+    let far: Hsla = rgba(0x6F86A6B3).into();
+    let far_core: Hsla = rgba(0x8FA9CCD0).into();
+    let star: Hsla = rgba(0x8899B366).into();
+    let star_bright: Hsla = rgba(0xE6EEFFE6).into();
 
-    let mut highlights = Vec::new();
-    for (idx, ch) in line.char_indices() {
-        let color = match ch {
-            '@' => Some(core),
-            'U' | '*' => Some(mid),
-            '+' | ';' | ':' | '.' => Some(soft),
-            _ => None,
+    let mut text = String::with_capacity(cells.len());
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    for (ch, layer) in cells {
+        let start = text.len();
+        text.push(ch);
+        let color = match (layer, ch) {
+            (Layer::Empty, _) => None,
+            (Layer::Star(true), _) => Some(star_bright),
+            (Layer::Star(false), _) => Some(star),
+            (Layer::Far, '@') => Some(far_core),
+            (Layer::Far, _) => Some(far),
+            (Layer::Near, '@') => Some(core),
+            (Layer::Near, 'U' | '*') => Some(mid),
+            (Layer::Near, _) => Some(soft),
         };
-        if let Some(color) = color {
-            let end = idx + ch.len_utf8();
-            highlights.push((
-                idx..end,
-                HighlightStyle {
-                    color: Some(color),
-                    font_weight: (ch == '@').then_some(FontWeight::BOLD),
-                    ..Default::default()
-                },
-            ));
+        let Some(color) = color else { continue };
+        let style = HighlightStyle {
+            color: Some(color),
+            font_weight: (layer == Layer::Near && ch == '@').then_some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        // Merge runs with the same style: fewer highlight ranges to shape every frame.
+        match highlights.last_mut() {
+            Some((range, last)) if range.end == start && *last == style => range.end = text.len(),
+            _ => highlights.push((start..text.len(), style)),
         }
     }
-    StyledText::new(line).with_highlights(highlights)
+    StyledText::new(text).with_highlights(highlights)
 }
 
 fn styled_cinema_line(line: &AsciiLine) -> StyledText {
@@ -298,7 +362,7 @@ pub struct CinemaBanner {
     pub loading: bool,
     /// The last fetch failed (offline or the APIs are down).
     pub failed: bool,
-    /// Width the banner occupies, used to size the art so all 96 columns fit.
+    /// Width the banner occupies, used to size the art so all the columns fit.
     pub width: Pixels,
     /// Advance of one monospace glyph divided by the font size (measured by the text system).
     pub advance_ratio: f32,
@@ -385,16 +449,36 @@ pub fn render_cinema_banner(banner: CinemaBanner, t: Theme, next_button: AnyElem
         None => art
             .with_animation(
                 "ascii-birds-loop",
-                // 118-column wrap in 8 s ≈ the original flight speed (94 columns in 6.4 s).
-                Animation::new(Duration::from_millis(8000)).repeat(),
+                // Foreground birds cross the 118-column wrap twice per loop (≈ the original
+                // flight speed); background birds once, for parallax.
+                Animation::new(Duration::from_millis(BIRDS_LOOP_MS)).repeat(),
                 |stack, delta| {
-                    stack.children(render_grid(delta).into_iter().map(styled_ascii_line))
+                    stack.children(render_layers(delta).into_iter().map(styled_ascii_line))
                 },
             )
             .into_any_element(),
     };
 
+    // Every new scene fades in instead of popping onto the screen.
+    let art = div().flex_none().child(art).with_animation(
+        ("ascii-fade-in", banner.scene_seq),
+        Animation::new(Duration::from_millis(480)).with_easing(ease_out_quint()),
+        |art, delta| art.opacity(delta),
+    );
+
+    // Soft vignette: the edges of the "screen" fade to black like a CRT / cinema frame.
+    let fade = |angle: f32, color: u32| {
+        linear_gradient(
+            angle,
+            linear_color_stop(rgba(color), 0.),
+            linear_color_stop(rgba(color & 0xFFFF_FF00), 1.),
+        )
+    };
+    let vignette_x = px(STAGE_PAD_X + 22.);
+    let vignette_y = px(STAGE_PAD_Y + 4.);
+
     let stage = div()
+        .relative()
         .flex()
         .flex_none()
         .items_center()
@@ -412,7 +496,43 @@ pub fn render_cinema_banner(banner: CinemaBanner, t: Theme, next_button: AnyElem
             linear_color_stop(rgba(SCREEN_TOP), 0.),
             linear_color_stop(rgba(SCREEN_BOTTOM), 1.),
         ))
-        .child(art);
+        .child(art)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(vignette_y)
+                .bg(fade(180., SCREEN_TOP)),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(vignette_y)
+                .bg(fade(0., SCREEN_BOTTOM)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(vignette_x)
+                .bg(fade(90., SCREEN_MID)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(vignette_x)
+                .bg(fade(270., SCREEN_MID)),
+        );
 
     let accent = category_color(category, &t);
     let pill = div()

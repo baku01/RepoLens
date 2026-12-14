@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds "Repo Atlas.app" for one target and zips it as dist/repo-atlas-v<version>-macos-<arch>.zip.
+# Builds "RepoLens.app" for one target and zips it as dist/repo-atlas-v<version>-macos-<arch>.zip.
 # usage: package-macos.sh <rust-target> <version> <arch>
 set -euo pipefail
 
@@ -8,7 +8,7 @@ version="${2:?version}"
 arch="${3:?arch label (aarch64|x86_64)}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 bin="$root/target/$target/release/repo-atlas"
-app="$root/dist/stage/Repo Atlas.app"
+app="$root/dist/stage/RepoLens.app"
 
 rm -rf "$root/dist/stage"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

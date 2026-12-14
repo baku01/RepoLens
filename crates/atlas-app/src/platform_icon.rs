@@ -7,7 +7,7 @@
 //! 2. When running from a `.app` bundle, keeps `Contents/Resources/AppIcon.icns`,
 //!    `Contents/PkgInfo`, and `Contents/Info.plist` synced with the running binary (leaving
 //!    Developer-ID-signed bundles untouched), re-signs ad-hoc if needed, and triggers
-//!    LaunchServices (`lsregister -f -R`) + Spotlight (`mdimport`) so Repo Atlas always
+//!    LaunchServices (`lsregister -f -R`) + Spotlight (`mdimport`) so RepoLens always
 //!    appears in Spotlight search.
 
 pub fn init() {

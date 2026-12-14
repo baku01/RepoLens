@@ -20,7 +20,8 @@ use gpui::{
 use crate::avatar_cache;
 use crate::file_icons;
 use crate::repo::{
-    Detail, DiffCell, DiffRow, FINDER_RESULTS, FlatRow, Loadable, MainTab, RefKind, RepoView,
+    Detail, DiffCell, DiffRow, FINDER_RESULTS, FlatRow, Loadable, MainTab, OpenFile, RefKind,
+    RepoView, WrapLayout,
 };
 use crate::scrollbar;
 use crate::settings_global::{SettingsGlobal, update_settings};
@@ -95,6 +96,111 @@ fn styled_line(spans: &[Span]) -> StyledText {
         text.push(' ');
     }
     StyledText::new(text).with_highlights(highlights)
+}
+
+/// Left padding of code after the line-number gutter, and trailing room after the longest line.
+const CODE_PAD_L: f32 = 12.;
+const CODE_PAD_R: f32 = 24.;
+
+/// Width of the line-number gutter and advance of one glyph in the code font.
+fn code_gutter(file: &OpenFile, size: f32, cx: &App) -> (Pixels, f32) {
+    let digits = file.lines.len().max(1).to_string().len().max(3) as f32;
+    // Measured in the chosen code font (it may be wider than the usual 0.6em).
+    let text_system = cx.text_system().clone();
+    let digit_w = text_system
+        .ch_advance(text_system.resolve_font(&gpui::font(mono_font())), px(size))
+        .map(f32::from)
+        .unwrap_or(size * 0.62);
+    (px((digits * digit_w + 22.).round()), digit_w)
+}
+
+/// Columns of code that fit next to the gutter in a viewer `width` wide (soft wrap).
+fn wrap_columns(width: Pixels, gutter_w: Pixels, digit_w: f32) -> usize {
+    let usable = f32::from(width) - f32::from(gutter_w) - CODE_PAD_L - CODE_PAD_R;
+    ((usable / digit_w.max(1.)).floor().max(0.) as usize).max(16)
+}
+
+/// Rebuilds the file's wrap layout for `cols` columns; `true` when it changed.
+fn ensure_wrap(file: &OpenFile, cols: usize) -> bool {
+    if file.wrap.borrow().cols == cols {
+        return false;
+    }
+    *file.wrap.borrow_mut() = WrapLayout::build(&file.line_chars, cols);
+    true
+}
+
+/// Styled runs covering characters `start..end` of a highlighted line.
+fn slice_spans(spans: &[Span], start: usize, end: usize) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for span in spans {
+        if pos >= end {
+            break;
+        }
+        let len = span.text.chars().count();
+        let (from, to) = (start.max(pos), end.min(pos + len));
+        if from < to {
+            out.push(Span {
+                text: span.text.chars().skip(from - pos).take(to - from).collect(),
+                color: span.color,
+                bold: span.bold,
+                italic: span.italic,
+            });
+        }
+        pos += len;
+    }
+    out
+}
+
+/// Joins hard-wrapped lines (commit messages wrapped at 72 columns, Markdown soft breaks) into
+/// paragraphs so the panel can wrap them to its own width. Lists, quotes, tables, indented and
+/// fenced code keep their line breaks.
+fn reflow_paragraphs(text: &str) -> Vec<String> {
+    fn is_structural(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        let indented = line.starts_with("    ") || line.starts_with('\t');
+        let bullet = ["- ", "* ", "+ ", "• ", "> ", "|", "#"]
+            .iter()
+            .any(|p| trimmed.starts_with(p));
+        let numbered = trimmed.split_once(['.', ')']).is_some_and(|(n, rest)| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && rest.starts_with(' ')
+        });
+        // Trailers such as "Co-authored-by: …" and "Signed-off-by: …".
+        let trailer = trimmed.split_once(": ").is_some_and(|(key, _)| {
+            !key.is_empty()
+                && key.chars().all(|c| c.is_alphanumeric() || c == '-')
+                && key.contains('-')
+        });
+        indented || bullet || numbered || trailer
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut joinable = false;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push(line.to_string());
+            joinable = false;
+            continue;
+        }
+        if in_fence || line.is_empty() || is_structural(line) {
+            out.push(line.to_string());
+            // A list item may continue on the next (non-structural) line.
+            joinable = !in_fence && !line.is_empty() && !line.starts_with("    ");
+            continue;
+        }
+        match out.last_mut() {
+            Some(previous) if joinable => {
+                previous.push(' ');
+                previous.push_str(line.trim_start());
+            }
+            _ => out.push(line.to_string()),
+        }
+        joinable = true;
+    }
+    out
 }
 
 /// Renders a diff line with Zed-style layered syntax highlighting AND intra-line word-diff
@@ -1135,7 +1241,7 @@ impl RepoView {
                         .gap(px(8.))
                         .h(px(ROW_H))
                         .w_full()
-                        .pr(px(12.))
+                        .pr(px(18.))
                         .overflow_hidden()
                         .cursor_pointer()
                         .when(selected, |d| {
@@ -1379,6 +1485,13 @@ impl RepoView {
             Loadable::Ready(file) => {
                 let url = self.repo.blob_url(&self.current_ref, &file.path);
                 let copy_path = file.path.clone();
+                let wrap = cx.global::<SettingsGlobal>().0.wrap_lines;
+                let code_size = cx.global::<SettingsGlobal>().0.code_font_size;
+                // Lines that run far past a typical viewer: nudge towards "Wrap".
+                let long_lines = file
+                    .line_chars
+                    .get(file.widest)
+                    .is_some_and(|&chars| chars > 400);
                 let header = div()
                     .flex()
                     .flex_none()
@@ -1414,6 +1527,28 @@ impl RepoView {
                                 file.lines.len()
                             )),
                     )
+                    .when(!file.binary, |d| {
+                        let accent = t.text_accent;
+                        let soft = t.accent_soft;
+                        d.child(
+                            ui::ghost_button("file-wrap", "Wrap", t)
+                                .when(wrap, |b| b.bg(soft).text_color(accent))
+                                .when(!wrap && long_lines, |b| {
+                                    b.border_1().border_color(t.warning.opacity(0.55))
+                                })
+                                .tooltip(ui::tooltip(if wrap {
+                                    "Stop wrapping long lines (Alt+Z)"
+                                } else if long_lines {
+                                    "This file has very long lines: wrap them to read everything (Alt+Z)"
+                                } else {
+                                    "Wrap long lines to the viewer width (Alt+Z)"
+                                }))
+                                .on_click(cx.listener(|_this, _: &ClickEvent, _window, cx| {
+                                    let current = cx.global::<SettingsGlobal>().0.wrap_lines;
+                                    update_settings(cx, |s| s.wrap_lines = !current);
+                                })),
+                        )
+                    })
                     .child(
                         ui::ghost_button("file-copy", "Copy path", t)
                             .tooltip(ui::tooltip("Copy file path to clipboard"))
@@ -1439,6 +1574,39 @@ impl RepoView {
                         t,
                     )
                     .into_any_element()
+                } else if wrap {
+                    // Soft wrap: lines are cut into rows that fit the viewer, so nothing hides
+                    // past the right edge (minified bundles become readable). The layout uses
+                    // last frame's width; the row processor rebuilds it if the width changed.
+                    let (gutter_w, digit_w) = code_gutter(file, code_size, cx);
+                    let width = self
+                        .files
+                        .file_scroll
+                        .0
+                        .borrow()
+                        .base_handle
+                        .bounds()
+                        .size
+                        .width;
+                    let built = file.wrap.borrow().cols;
+                    let cols = if width > px(0.) {
+                        wrap_columns(width, gutter_w, digit_w)
+                    } else if built > 0 {
+                        built
+                    } else {
+                        120
+                    };
+                    ensure_wrap(file, cols);
+                    let rows = file.wrap.borrow().rows.len();
+                    let list = scrollbar::frame(
+                        uniform_list("lines", rows, cx.processor(Self::render_line_rows))
+                            .track_scroll(&self.files.file_scroll)
+                            .w_full()
+                            .flex_1()
+                            .min_h(px(0.)),
+                        scrollbar::vertical("lines-scrollbar", &self.files.file_scroll, t),
+                    );
+                    Self::file_body(file.truncated, list, t)
                 } else {
                     let list = scrollbar::frame(
                         uniform_list(
@@ -1456,32 +1624,37 @@ impl RepoView {
                         .min_h(px(0.)),
                         scrollbar::both("lines-scrollbar", &self.files.file_scroll, t),
                     );
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .overflow_hidden()
-                        .when(file.truncated, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(12.))
-                                    .py(px(5.))
-                                    .bg(t.warning.opacity(0.18))
-                                    .border_b_1()
-                                    .border_color(t.warning.opacity(0.35))
-                                    .text_size(px(11.))
-                                    .text_color(t.text)
-                                    .child("File truncated: it is larger than the viewer limit."),
-                            )
-                        })
-                        .child(list)
-                        .into_any_element()
+                    Self::file_body(file.truncated, list, t)
                 };
                 shell.child(header).child(body).into_any_element()
             }
         }
+    }
+
+    /// Code list plus the "truncated" notice above it.
+    fn file_body(truncated: bool, list: impl IntoElement, t: &Theme) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .when(truncated, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(12.))
+                        .py(px(5.))
+                        .bg(t.warning.opacity(0.18))
+                        .border_b_1()
+                        .border_color(t.warning.opacity(0.35))
+                        .text_size(px(11.))
+                        .text_color(t.text)
+                        .child("File truncated: it is larger than the viewer limit (2 MB). Use \"Browser\" to see all of it."),
+                )
+            })
+            .child(list)
+            .into_any_element()
     }
 
     fn render_line_rows(
@@ -1492,60 +1665,85 @@ impl RepoView {
     ) -> Vec<AnyElement> {
         let t = *cx.global::<Theme>();
         let size = cx.global::<SettingsGlobal>().0.code_font_size;
+        let wrap = cx.global::<SettingsGlobal>().0.wrap_lines;
         let Loadable::Ready(file) = &self.files.file else {
             return Vec::new();
         };
+        let (gutter_w, digit_w) = code_gutter(file, size, cx);
+        // Opaque, so code scrolling under the gutter never shows through.
+        let gutter_bg = t.app_bg.blend(t.panel_bg.opacity(0.55));
+        let row = |number: Option<usize>, spans: &[Span], scroll_x: Pixels| {
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .h(px(size + 6.))
+                // Code starts after the gutter; trailing room keeps the end of the longest
+                // line clear of the vertical scrollbar.
+                .pl(gutter_w + px(CODE_PAD_L))
+                .pr(px(CODE_PAD_R))
+                .font_family(mono_font())
+                .text_size(px(size))
+                .text_color(t.text_normal)
+                .whitespace_nowrap()
+                .child(styled_line(spans))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(-scroll_x)
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .h_full()
+                        .w(gutter_w)
+                        .pr(px(10.))
+                        .bg(gutter_bg)
+                        .border_r_1()
+                        .border_color(t.border_subtle)
+                        .text_color(t.text_disabled)
+                        .child(number.map(|n| n.to_string()).unwrap_or_default()),
+                )
+                .into_any_element()
+        };
+
+        if wrap {
+            // The scroll handle already holds this frame's bounds: if the viewer width changed
+            // since `render_file_view` sized the list, rebuild the rows and draw again.
+            let width = self
+                .files
+                .file_scroll
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size
+                .width;
+            if width > px(0.) && ensure_wrap(file, wrap_columns(width, gutter_w, digit_w)) {
+                cx.notify();
+            }
+            let layout = file.wrap.borrow();
+            let cols = layout.cols;
+            return range
+                .filter_map(|ix| {
+                    let &(line, start) = layout.rows.get(ix)?;
+                    let (line, start) = (line as usize, start as usize);
+                    let spans = file.lines.get(line)?;
+                    let chunk = slice_spans(spans, start, start + cols);
+                    // Continuation rows leave the gutter empty, like an editor's soft wrap.
+                    Some(row((start == 0).then_some(line + 1), &chunk, px(0.)))
+                })
+                .collect();
+        }
+
         // Rows are positioned at `scroll_offset.x` by `uniform_list`, so shifting the gutter back
         // by the same amount pins the line numbers to the left edge while the code scrolls
         // underneath (like Zed's editor gutter). The offset is already clamped for this frame.
         let scroll_x = self.files.file_scroll.0.borrow().base_handle.offset().x;
-        let digits = file.lines.len().max(1).to_string().len().max(3) as f32;
-        // Measured in the chosen code font (it may be wider than the usual 0.6em).
-        let text_system = cx.text_system().clone();
-        let digit_w = text_system
-            .ch_advance(text_system.resolve_font(&gpui::font(mono_font())), px(size))
-            .map(f32::from)
-            .unwrap_or(size * 0.62);
-        let gutter_w = px((digits * digit_w + 22.).round());
-        // Opaque, so code scrolling under the gutter never shows through.
-        let gutter_bg = t.app_bg.blend(t.panel_bg.opacity(0.55));
         range
             .filter_map(|ix| {
                 let spans = file.lines.get(ix)?;
-                Some(
-                    div()
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .h(px(size + 6.))
-                        // Code starts after the gutter; trailing room keeps the end of the
-                        // longest line clear of the vertical scrollbar.
-                        .pl(gutter_w + px(12.))
-                        .pr(px(24.))
-                        .font_family(mono_font())
-                        .text_size(px(size))
-                        .text_color(t.text_normal)
-                        .whitespace_nowrap()
-                        .child(styled_line(spans))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(-scroll_x)
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .h_full()
-                                .w(gutter_w)
-                                .pr(px(10.))
-                                .bg(gutter_bg)
-                                .border_r_1()
-                                .border_color(t.border_subtle)
-                                .text_color(t.text_disabled)
-                                .child((ix + 1).to_string()),
-                        )
-                        .into_any_element(),
-                )
+                Some(row(Some(ix + 1), spans, scroll_x))
             })
             .collect()
     }
@@ -1635,10 +1833,23 @@ impl RepoView {
             .into_any_element()
         } else if rows_len == 0 {
             ui::empty_state("No textual changes (mode or rename only).", t).into_any_element()
+        } else if split {
+            // Side by side: both halves share the viewer width. Sizing the halves to the
+            // longest line pushed the new side off screen; long lines are clipped here and
+            // scroll horizontally in the unified layout.
+            scrollbar::frame(
+                uniform_list("diff-rows", rows_len, cx.processor(Self::render_diff_rows))
+                    .track_scroll(&diff.scroll)
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.)),
+                scrollbar::vertical("diff-scrollbar", &diff.scroll, t),
+            )
+            .into_any_element()
         } else {
             // Measure a code row (hunk headers are not sized to the code) so `uniform_list`
             // knows how far it can scroll horizontally.
-            let rows = if split { &diff.split } else { &diff.unified };
+            let rows = &diff.unified;
             let measure_ix = rows.iter().position(|row| row.header.is_none());
             scrollbar::frame(
                 uniform_list("diff-rows", rows_len, cx.processor(Self::render_diff_rows))
@@ -1752,8 +1963,13 @@ impl RepoView {
         let advance = text_system
             .ch_advance(text_system.resolve_font(&gpui::font(mono_font())), px(font))
             .unwrap_or(px(font * 0.62));
-        let cell_w = px(48. + 18. + 24.) + advance * diff.widest_chars as f32;
-        let row_w = if split { cell_w * 2. + px(1.) } else { cell_w };
+        let (cell_w, row_w) = if split {
+            // Two equal halves of the viewer (see `render_diff`).
+            (px(0.), px(0.))
+        } else {
+            let cell_w = px(48. + 18. + 24.) + advance * diff.widest_chars as f32;
+            (cell_w, cell_w)
+        };
         range
             .filter_map(|ix| {
                 let row = rows.get(ix)?;
@@ -1962,7 +2178,8 @@ impl RepoView {
                         .gap(px(10.))
                         .w_full()
                         .h(px(36.))
-                        .px(px(12.))
+                        .pl(px(12.))
+                        .pr(px(18.))
                         .overflow_hidden()
                         .cursor_pointer()
                         .when(selected, |d| {
@@ -2134,7 +2351,8 @@ impl RepoView {
                         .gap(px(10.))
                         .w_full()
                         .h(px(36.))
-                        .px(px(12.))
+                        .pl(px(12.))
+                        .pr(px(18.))
                         .overflow_hidden()
                         .cursor_pointer()
                         .when(selected, |d| {
@@ -2257,12 +2475,12 @@ impl RepoView {
             .text_size(px(12.))
             .line_height(px(18.))
             .text_color(t.text_normal);
-        for line in text.lines() {
+        for line in reflow_paragraphs(text) {
             block = block.child(div().w_full().min_w(px(0.)).min_h(px(18.)).child(
                 if line.is_empty() {
                     " ".to_string()
                 } else {
-                    line.to_string()
+                    line
                 },
             ));
         }
@@ -3266,7 +3484,48 @@ impl Render for RepoView {
 
 #[cfg(test)]
 mod tests {
-    use super::compact_count;
+    use super::{Span, compact_count, reflow_paragraphs, slice_spans};
+
+    #[test]
+    fn slicing_spans_keeps_styles_across_chunk_edges() {
+        let span = |text: &str, color| Span {
+            text: text.to_string(),
+            color,
+            bold: false,
+            italic: false,
+        };
+        let line = vec![
+            span("let ", Some(1)),
+            span("ação", None),
+            span(" = 1;", Some(2)),
+        ];
+        let chunk = slice_spans(&line, 2, 7);
+        let texts: Vec<_> = chunk.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["t ", "açã"]);
+        assert_eq!(chunk[0].color, Some(1));
+        assert!(slice_spans(&line, 40, 50).is_empty());
+    }
+
+    #[test]
+    fn hard_wrapped_paragraphs_are_joined_but_structure_is_kept() {
+        let text = "When a match wraps the\nterminal scrolls.\n\n- item one\n  continues\n- item two\n\n```\nfn a() {}\nfn b() {}\n```\nSigned-off-by: A <a@b>\nCo-authored-by: B <b@c>";
+        assert_eq!(
+            reflow_paragraphs(text),
+            vec![
+                "When a match wraps the terminal scrolls.",
+                "",
+                "- item one continues",
+                "- item two",
+                "",
+                "```",
+                "fn a() {}",
+                "fn b() {}",
+                "```",
+                "Signed-off-by: A <a@b>",
+                "Co-authored-by: B <b@c>",
+            ]
+        );
+    }
 
     #[test]
     fn compact_counts_read_like_github() {
