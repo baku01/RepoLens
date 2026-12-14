@@ -44,12 +44,13 @@ actions!(
         FindFile,
         RefreshRepo,
         FocusFilter,
+        ToggleWrap,
         CheckUpdates,
         Quit,
     ]
 );
 
-pub const APP_NAME: &str = "Repo Atlas";
+pub const APP_NAME: &str = "RepoLens";
 const MAX_RESTORED_TABS: usize = 6;
 const UPDATE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 
@@ -63,6 +64,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary("cmd-p", "ctrl-p"), FindFile, None),
         KeyBinding::new(secondary("cmd-r", "ctrl-r"), RefreshRepo, None),
         KeyBinding::new(secondary("cmd-f", "ctrl-f"), FocusFilter, None),
+        KeyBinding::new("alt-z", ToggleWrap, None),
         KeyBinding::new(secondary("cmd-q", "ctrl-q"), Quit, None),
     ]);
 }
@@ -85,6 +87,7 @@ pub fn set_menus(cx: &mut App) {
             MenuItem::action("Find File…", FindFile),
             MenuItem::action("Refresh", RefreshRepo),
         ]),
+        Menu::new("View").items([MenuItem::action("Toggle Line Wrap", ToggleWrap)]),
     ]);
 }
 
@@ -2337,7 +2340,7 @@ impl AtlasApp {
                                                     .text_size(px(11.))
                                                     .line_height(px(16.))
                                                     .text_color(t.text_disabled)
-                                                    .child("Accepts web URLs (…/tree/branch/path, …/commit/sha, …/pull/1), git@ and ssh:// addresses, `git clone` lines and owner/name."),
+                                                    .child("Paste a repository, branch, file, commit or PR/MR link, an SSH or `git clone` address, or just owner/name."),
                                             ),
                                     ),
                             )
@@ -3532,6 +3535,10 @@ impl Render for AtlasApp {
                 if let Some(view) = this.active_view() {
                     view.update(cx, |view, cx| view.refresh(cx));
                 }
+            }))
+            .on_action(cx.listener(|_this, _: &ToggleWrap, _window, cx| {
+                let current = cx.global::<SettingsGlobal>().0.wrap_lines;
+                update_settings(cx, |s| s.wrap_lines = !current);
             }))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 if let Some(view) = this.active_view() {
